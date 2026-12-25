@@ -3,346 +3,323 @@ import SwiftData
 import UIKit
 
 struct PlayerView: View {
-    let plan: WorkoutPlan
+    let items: [PlanItem]
+    let focusName: String
 
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var engine: WorkoutEngine
+    @AppStorage("healthEnabled") private var healthEnabled = true
 
-    private enum Phase { case work, rest }
+    private enum HealthState {
+        case none, saving, saved, failed
+    }
 
-    @State private var index = 0
-    @State private var setNumber = 1
-    @State private var phase: Phase = .rest
-    @State private var reps = 0
-    @State private var secondsLeft = 10
-    @State private var restTotal = 10
+    @State private var showExit = false
     @State private var finished = false
-    @State private var startDate = Date()
-    @State private var completedSets = 0
-    @State private var results: [UUID: [Int]] = [:]
-    @State private var adaptiveNotes: [String] = []
-    @State private var summarySeconds = 0
-    @State private var showQuit = false
+    @State private var summary: [TargetChange] = []
+    @State private var durationSeconds = 0
+    @State private var healthState: HealthState = .none
 
-    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-
-    private var items: [PlanItem] { plan.items }
-    private var item: PlanItem { items[min(index, items.count - 1)] }
-
-    private var progressValue: Double {
-        if finished || items.isEmpty { return 1 }
-        let part = Double(setNumber - 1) / Double(max(item.sets, 1))
-        return (Double(index) + part) / Double(items.count)
+    init(items: [PlanItem], focusName: String) {
+        self.items = items
+        self.focusName = focusName
+        _engine = StateObject(wrappedValue: WorkoutEngine(items: items))
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            header
-            if finished {
-                summaryView
-            } else if phase == .rest {
-                restView
-            } else {
-                workView
+        NavigationStack {
+            Group {
+                if finished {
+                    finishedView
+                } else if let step = engine.currentStep {
+                    stepView(step)
+                } else {
+                    ProgressView()
+                }
+            }
+            .navigationTitle(focusName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !finished {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            showExit = true
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("Training beenden?", isPresented: $showExit, titleVisibility: .visible) {
+                Button("Speichern und beenden") { engine.finish(completed: false) }
+                Button("Verwerfen", role: .destructive) {
+                    engine.cancel()
+                    dismiss()
+                }
+                Button("Weiter trainieren", role: .cancel) {}
             }
         }
-        .padding()
-        .onReceive(ticker) { _ in tick() }
+        .interactiveDismissDisabled()
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            startDate = Date()
-            startRest(seconds: 10)
+            engine.start()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            engine.cancel()
         }
-        .confirmationDialog("Training beenden?", isPresented: $showQuit, titleVisibility: .visible) {
-            Button("Beenden und speichern") { finish() }
-            Button("Beenden ohne Speichern", role: .destructive) { dismiss() }
-            Button("Weiter trainieren", role: .cancel) { }
+        .onChange(of: showExit) { _, value in
+            engine.isHeld = value
+        }
+        .onChange(of: engine.isFinished) { _, done in
+            if done { complete() }
         }
     }
 
-    // MARK: Bausteine
+    // MARK: Ansichten
 
-    private var header: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Button {
-                    if finished { dismiss() } else { showQuit = true }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(plan.title)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Image(systemName: "xmark.circle.fill").font(.title2).opacity(0)
+    @ViewBuilder
+    private func stepView(_ step: WorkoutStep) -> some View {
+        VStack(spacing: 16) {
+            ProgressView(value: engine.progress)
+            if step.isRest {
+                restView()
+            } else {
+                workView(step)
             }
-            ProgressView(value: progressValue)
         }
+        .padding()
     }
 
-    private var setLabel: String {
-        if item.exercise.perSide { return "Seite \(setNumber) von \(item.sets)" }
-        if item.sets > 1 { return "Satz \(setNumber) von \(item.sets)" }
-        return item.exercise.category.rawValue
-    }
+    @ViewBuilder
+    private func workView(_ step: WorkoutStep) -> some View {
+        let item = engine.items[step.itemIndex]
+        let color = item.exercise.category.color
 
-    private var workView: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            Image(systemName: item.exercise.category.symbol)
-                .font(.system(size: 64))
-                .foregroundStyle(item.exercise.category.color)
+        VStack(spacing: 16) {
+            Text(item.exercise.category.rawValue.uppercased())
+                .font(.caption.bold())
+                .foregroundStyle(color)
             Text(item.exercise.name)
-                .font(.title.bold())
+                .font(.largeTitle.bold())
                 .multilineTextAlignment(.center)
-            Text(setLabel)
+            Text("Satz \(step.setNo) von \(item.sets)")
                 .foregroundStyle(.secondary)
 
-            if item.exercise.timed {
-                ZStack {
-                    Circle().stroke(Color.secondary.opacity(0.2), lineWidth: 14)
-                    Circle()
-                        .trim(from: 0, to: CGFloat(secondsLeft) / CGFloat(max(item.target, 1)))
-                        .stroke(item.exercise.category.color, style: StrokeStyle(lineWidth: 14, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(.linear(duration: 1), value: secondsLeft)
-                    Text("\(secondsLeft)")
-                        .font(.system(size: 64, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                }
-                .frame(width: 200, height: 200)
+            Image(systemName: item.exercise.category.symbol)
+                .font(.system(size: 60))
+                .foregroundStyle(color)
+                .padding(.vertical, 8)
 
-                Button("Fertig ✓") { completeSet() }
-                    .buttonStyle(.bordered)
+            if item.exercise.isTimed {
+                Text(timeString(engine.remaining))
+                    .font(.system(size: 72, weight: .bold, design: .rounded))
+                    .monospacedDigit()
             } else {
-                HStack(spacing: 28) {
-                    Button { if reps > 0 { reps -= 1 } } label: {
+                Text("Ziel: \(item.target) Wdh.")
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 32) {
+                    Button {
+                        engine.reps = max(0, engine.reps - 1)
+                        Haptics.tap()
+                    } label: {
                         Image(systemName: "minus.circle.fill").font(.system(size: 52))
                     }
-                    VStack {
-                        Text("\(reps)")
-                            .font(.system(size: 72, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                        Text("Ziel \(item.target)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button { reps += 1 } label: {
+                    Text("\(engine.reps)")
+                        .font(.system(size: 72, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .frame(minWidth: 110)
+                    Button {
+                        engine.reps += 1
+                        Haptics.tap()
+                    } label: {
                         Image(systemName: "plus.circle.fill").font(.system(size: 52))
                     }
                 }
+            }
+
+            DisclosureGroup("Ausführung") {
+                Text(item.exercise.howTo)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Spacer()
+
+            if item.exercise.isTimed {
+                HStack(spacing: 12) {
+                    Button {
+                        engine.togglePause()
+                    } label: {
+                        Label(engine.paused ? "Weiter" : "Pause",
+                              systemImage: engine.paused ? "play.fill" : "pause.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
+                    Button {
+                        engine.completeWork(skipped: true)
+                    } label: {
+                        Label("Überspringen", systemImage: "forward.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Button {
+                        engine.completeWork(skipped: true)
+                    } label: {
+                        Text("Überspringen").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
+                    Button {
+                        engine.completeWork(skipped: false)
+                    } label: {
+                        Label("Satz fertig", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func restView() -> some View {
+        VStack(spacing: 16) {
+            Text("Pause")
+                .font(.largeTitle.bold())
+            Text(timeString(engine.remaining))
+                .font(.system(size: 72, weight: .bold, design: .rounded))
+                .monospacedDigit()
+
+            if let next = engine.nextWorkStep {
+                let nextItem = engine.items[next.itemIndex]
+                VStack(spacing: 4) {
+                    Text("Als Nächstes")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(nextItem.exercise.name)
+                        .font(.title3.bold())
+                    Text("Satz \(next.setNo) von \(nextItem.sets) · \(nextItem.summary)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 8)
+            }
+
+            Spacer()
+
+            HStack(spacing: 12) {
+                Button {
+                    engine.addRest(seconds: 15)
+                } label: {
+                    Label("+15 s", systemImage: "plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
 
                 Button {
-                    completeSet()
+                    engine.skipRest()
                 } label: {
-                    Text("Satz abschließen")
-                        .font(.headline)
+                    Label("Weiter", systemImage: "forward.fill")
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
             }
-
-            Text(item.exercise.how)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal)
-
-            Spacer()
-
-            Button("Übung überspringen") { skipExercise() }
-                .font(.subheadline)
         }
     }
 
-    private var restView: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            Text(completedSets == 0 ? "Mach dich bereit" : "Pause")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text("\(secondsLeft)")
-                .font(.system(size: 90, weight: .bold, design: .rounded))
-                .monospacedDigit()
-            ProgressView(value: Double(restTotal - secondsLeft), total: Double(max(restTotal, 1)))
-                .padding(.horizontal, 40)
-
-            VStack(spacing: 4) {
-                Text("Als Nächstes")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(item.exercise.name)
-                    .font(.title3.bold())
-                Text(setLabel)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.top, 12)
-
-            HStack(spacing: 16) {
-                Button("+15 s") {
-                    secondsLeft += 15
-                    restTotal += 15
+    private var finishedView: some View {
+        List {
+            Section {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 56))
+                        .foregroundStyle(.green)
+                    Text("Geschafft!")
+                        .font(.largeTitle.bold())
+                    Text("Dauer: \(timeString(durationSeconds))")
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.bordered)
-                Button("Weiter") { endRest() }
-                    .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
             }
-            Spacer()
-        }
-    }
 
-    private var summaryView: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 64))
-                    .foregroundStyle(.green)
-                Text("Geschafft!")
-                    .font(.largeTitle.bold())
-                HStack(spacing: 12) {
-                    StatCard(title: "Dauer", value: "\(max(summarySeconds / 60, 1))", unit: "Min.", symbol: "clock.fill", color: .teal)
-                    StatCard(title: "Sätze", value: "\(completedSets)", unit: "", symbol: "checkmark.circle.fill", color: .orange)
-                }
-                if !adaptiveNotes.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Anpassungen für das nächste Mal")
-                            .font(.headline)
-                        ForEach(adaptiveNotes, id: \.self) { note in
-                            Text("• " + note).font(.subheadline)
-                        }
+            if healthEnabled && healthState != .none {
+                Section("Apple Health") {
+                    switch healthState {
+                    case .saving:
+                        Label("Wird gespeichert …", systemImage: "heart")
+                    case .saved:
+                        Label("In Apple Health gespeichert", systemImage: "heart.fill")
+                            .foregroundStyle(.red)
+                    case .failed:
+                        Label("Nicht gespeichert (Zugriff prüfen unter Einstellungen)", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    case .none:
+                        EmptyView()
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
                 }
+            }
+
+            if !summary.isEmpty {
+                Section("Neue Ziele") {
+                    ForEach(summary) { row in
+                        LabeledContent(row.name, value: row.text)
+                    }
+                }
+            }
+
+            Section {
                 Button {
                     dismiss()
                 } label: {
-                    Text("Schließen")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                    Text("Fertig").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+                .listRowBackground(Color.clear)
             }
         }
     }
 
-    // MARK: Ablauf
+    // MARK: Abschluss
 
-    private func tick() {
-        if finished || items.isEmpty { return }
-        if phase == .rest {
-            secondsLeft -= 1
-            if secondsLeft <= 3 && secondsLeft > 0 { haptic(.light) }
-            if secondsLeft <= 0 { endRest() }
-        } else if item.exercise.timed {
-            secondsLeft -= 1
-            if secondsLeft <= 3 && secondsLeft > 0 { haptic(.light) }
-            if secondsLeft <= 0 { completeSet() }
-        }
-    }
+    private func complete() {
+        guard !finished else { return }
 
-    private func startRest(seconds: Int) {
-        phase = .rest
-        secondsLeft = seconds
-        restTotal = seconds
-    }
-
-    private func endRest() {
-        phase = .work
-        if item.exercise.timed {
-            secondsLeft = item.target
-        } else {
-            reps = item.target
-        }
-        haptic(.medium)
-    }
-
-    private func completeSet() {
-        let current = item
-        let achieved = current.exercise.timed ? current.target : reps
-        results[current.id, default: []].append(achieved)
-        completedSets += 1
-
-        if !current.exercise.timed {
-            context.insert(SetRecord(exerciseID: current.exercise.id, date: Date(),
-                                     reps: achieved, target: current.target))
+        let entries = engine.entries.map { WorkoutRecorder.Entry(item: $0.item, values: $0.values) }
+        if entries.isEmpty {
+            dismiss()
+            return
         }
 
-        let rest = current.exercise.category.restSeconds
-        if setNumber < current.sets {
-            setNumber += 1
-            startRest(seconds: rest)
-        } else if index < items.count - 1 {
-            index += 1
-            setNumber = 1
-            startRest(seconds: rest)
-        } else {
-            finish()
-        }
-        haptic(.heavy)
-    }
+        let start = engine.startDate
+        let end = engine.endDate
+        durationSeconds = max(1, Int(end.timeIntervalSince(start)))
 
-    private func skipExercise() {
-        if index < items.count - 1 {
-            index += 1
-            setNumber = 1
-            startRest(seconds: 10)
-        } else {
-            finish()
-        }
-    }
-
-    private func finish() {
-        if finished { return }
-        summarySeconds = Int(Date().timeIntervalSince(startDate))
-        adaptiveNotes = adaptTargets()
-        if completedSets > 0 {
-            context.insert(SessionRecord(date: Date(), title: plan.title,
-                                         seconds: summarySeconds, sets: completedSets))
-        }
-        try? context.save()
+        summary = WorkoutRecorder.save(entries: entries, focus: focusName,
+                                       duration: durationSeconds, start: start, in: context)
         finished = true
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-    }
+        UIApplication.shared.isIdleTimerDisabled = false
 
-    /// Einfacher adaptiver Trainer für Wiederholungsübungen
-    private func adaptTargets() -> [String] {
-        var notes: [String] = []
-        for planItem in items {
-            let exercise = planItem.exercise
-            guard exercise.category == .kraft, !exercise.timed,
-                  let list = results[planItem.id], list.count == planItem.sets else { continue }
-
-            let target = planItem.target
-            if list.allSatisfy({ $0 >= target + 2 }) {
-                let newTarget = target + 2
-                TargetStore.set(newTarget, forID: exercise.id)
-                notes.append("\(exercise.name): Ziel steigt auf \(newTarget) Wdh.")
-            } else {
-                let average = Double(list.reduce(0, +)) / Double(list.count)
-                if average <= Double(target) - 3 {
-                    let newTarget = max(4, target - 2)
-                    TargetStore.set(newTarget, forID: exercise.id)
-                    notes.append("\(exercise.name): Ziel sinkt auf \(newTarget) Wdh. Leichtere Variante: \(exercise.easier)")
-                }
+        if healthEnabled {
+            healthState = .saving
+            let name = focusName
+            Task {
+                let ok = await HealthRecorder.shared.saveWorkout(focusName: name, start: start, end: end)
+                await MainActor.run { healthState = ok ? .saved : .failed }
             }
         }
-        return notes
-    }
-
-    private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
-        UIImpactFeedbackGenerator(style: style).impactOccurred()
     }
 }
